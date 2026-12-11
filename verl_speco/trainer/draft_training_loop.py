@@ -953,6 +953,32 @@ async def _run_standalone_draft_training_async(
     draft_config = config.actor_rollout_ref
     drafter_cfg = draft_config.rollout.drafter
     training_cfg = drafter_cfg.training
+    epoch_config = None
+    if not training_cfg.get("_epoch_pipeline") and (
+        training_cfg.get("num_epochs") is not None
+        or training_cfg.get("max_packed_tokens") is not None
+    ):
+        from verl_speco.data.epoch_batching import EpochBatchConfig
+
+        epoch_config = EpochBatchConfig.from_training(
+            training_cfg, explicit_fields=training_cfg.get("_epoch_explicit_fields", ())
+        )
+        source_path = training_cfg.feature_store.get("path")
+        if source_path and Path(source_path).is_dir():
+            raise ValueError(
+                "Saved-hidden epoch training uses verl_speco.standalone_tq_training_launcher "
+                "with speco.draft_training.data_source=saved_hidden and data.train_files; "
+                "the direct prepared launcher is only for online text"
+            )
+        if (
+            scheduled_commands is not None
+            or str(training_cfg.feature_store.get("type", "")).strip().lower()
+            != "prepared"
+        ):
+            raise ValueError(
+                "Epoch training requires feature_store.type=prepared "
+                "and the direct draft_train launcher"
+            )
     resume_format = training_cfg.get("checkpoint_resume_format", "tensor")
     if not isinstance(resume_format, str) or resume_format not in {"tensor", "gzip"}:
         raise ValueError("checkpoint_resume_format must be tensor or gzip")
@@ -1168,6 +1194,13 @@ async def _run_standalone_draft_training_async(
             training_cfg, draft_config.model.get("path"), world_size
         ),
     }
+    if training_cfg.get("_epoch_pipeline"):
+        from verl_speco.trainer.scheduler.epoch_pipeline import EpochReferencePipeline
+
+        epoch_pipeline = EpochReferencePipeline(training_cfg._epoch_pipeline)
+        trainer._standalone_training_plan["epoch_pipeline_identity"] = (
+            epoch_pipeline.identity
+        )
     retention_keep = training_cfg.get("checkpoint_retention_keep_last", 0)
     retention_delete = training_cfg.get("checkpoint_retention_delete", False)
     retention_inherit = training_cfg.get("checkpoint_retention_inherit_run", False)
@@ -1189,6 +1222,13 @@ async def _run_standalone_draft_training_async(
     _assert_standalone_layer_migration(trainer, getattr(backend, "model_type", None))
     max_steps = int(training_cfg.get("max_steps", training_cfg.get("step", 1000)) or 0)
     save_interval = int(training_cfg.get("save_interval_steps", 0) or 0)
+    from verl_speco.trainer.scheduler.epoch_scheduler import epoch_checkpoint_due
+
+    save_interval_epochs = training_cfg.get("save_interval_epochs", 0)
+    if type(save_interval_epochs) is not int or save_interval_epochs < 0:
+        raise ValueError("save_interval_epochs must be a non-negative integer")
+    if save_interval_epochs and training_cfg.get("num_epochs") is None:
+        raise ValueError("save_interval_epochs requires num_epochs")
     snapshot_interval = training_cfg.get("trainable_snapshot_interval_steps", 0)
     snapshot_max_bytes = training_cfg.get("trainable_snapshot_max_bytes", 0)
     if type(snapshot_interval) is not int or snapshot_interval < 0:
@@ -1256,7 +1296,24 @@ async def _run_standalone_draft_training_async(
             rank,
             time.perf_counter() - stage_started,
         )
+        if training_cfg.get("_epoch_pipeline") and not _all_ranks_true(
+            int(getattr(trainer.model_config, "block_size", 16))
+            == epoch_pipeline.planner.config.alignment,
+            trainer.runtime_device,
+        ):
+            raise ValueError("Epoch planner and Consumer block alignment differ")
         initial_optimizer_step = int(trainer.optimizer_steps_total)
+        if epoch_config is not None:
+            from verl_speco.trainer.epoch_executor import run_prepared_epoch_training
+
+            return await run_prepared_epoch_training(
+                config,
+                trainer,
+                epoch_config,
+                rank=rank,
+                world_size=world_size,
+                trackers=standalone_trackers,
+            )
         optimizer_step = initial_optimizer_step
         last_saved_step = optimizer_step
         resume_input_path = _standalone_resume_input_path(
@@ -1523,7 +1580,9 @@ async def _run_standalone_draft_training_async(
                     raise ValueError("reference_streaming_prepare must be a boolean")
                 prepare_batch = partial(
                     store.prepare_batch,
-                    max_window=training_cfg.get(
+                    max_window=None
+                    if training_cfg.get("_epoch_pipeline")
+                    else training_cfg.get(
                         "dflash_max_window"
                         if algorithm == "dflash2"
                         else f"{algorithm}_max_window",
@@ -2024,6 +2083,11 @@ async def _run_standalone_draft_training_async(
                     step_metrics["perf/loader_batch_prepare_time"] = float(
                         tq_local_batch.batch_prepare_seconds
                     )
+            if tq_local_batch is not None and tq_local_batch.epoch_progress is not None:
+                step_metrics.update(
+                    (f"train/{key}", float(value))
+                    for key, value in tq_local_batch.epoch_progress.items()
+                )
             _log_standalone_step_metrics(step_metrics, rank=rank)
             tracking_metrics = _select_standalone_tracking_metrics(step_metrics)
             if training_events is not None and rank == 0:
@@ -2063,7 +2127,12 @@ async def _run_standalone_draft_training_async(
                     token_window.record_checkpoint(
                         time.perf_counter() - snapshot_started
                     )
-            if save_interval > 0 and optimizer_step % save_interval == 0:
+            epoch_progress = (
+                tq_local_batch.epoch_progress if tq_local_batch is not None else None
+            )
+            if (
+                save_interval > 0 and optimizer_step % save_interval == 0
+            ) or epoch_checkpoint_due(save_interval_epochs, epoch_progress):
                 checkpoint_block_started = time.perf_counter()
                 if feature_store_type == "ray_reference":
                     _drain_batch_finalizer_across_ranks(
@@ -2099,6 +2168,11 @@ async def _run_standalone_draft_training_async(
                     data_progress=data_progress,
                     loader_config=file_loader_config,
                     input_fingerprint=resume_input_fingerprint,
+                    epoch=epoch_progress["epoch"]
+                    if save_interval_epochs
+                    and epoch_progress is not None
+                    and epoch_checkpoint_due(1, epoch_progress)
+                    else None,
                 )
                 if rank == 0:
                     logger.info(
@@ -2156,6 +2230,11 @@ async def _run_standalone_draft_training_async(
                 data_progress=data_progress,
                 loader_config=file_loader_config,
                 input_fingerprint=resume_input_fingerprint,
+                epoch=epoch_progress["epoch"]
+                if save_interval_epochs
+                and epoch_progress is not None
+                and epoch_checkpoint_due(1, epoch_progress)
+                else None,
             )
             if rank == 0:
                 logger.info(
@@ -2695,7 +2774,14 @@ def _save_standalone_checkpoint(
     checkpoint_dir = getattr(trainer, "checkpoint_dir", None)
     if not checkpoint_dir:
         return {"saved": False, "reason": "missing_checkpoint_dir"}
-    checkpoint_path = os.path.join(checkpoint_dir, f"draft_step_{int(step)}")
+    from verl_speco.trainer.checkpoint import standalone_checkpoint_name
+
+    checkpoint_path = os.path.join(
+        checkpoint_dir,
+        standalone_checkpoint_name(
+            step, getattr(trainer, "_standalone_checkpoint_epoch", None)
+        ),
+    )
     pending_full_checkpoint = getattr(trainer, "_pending_full_checkpoint_future", None)
     pending_done = getattr(pending_full_checkpoint, "done", None)
     if callable(pending_done) and not pending_done():
@@ -2808,6 +2894,7 @@ def _save_standalone_checkpoint_across_ranks(
     *,
     device: torch.device,
     wait: bool = False,
+    epoch: int | None = None,
     consumed_sequence_nos: set[int] | None = None,
     input_path: str | None = None,
     producer_shuffle: dict[str, Any] | None = None,
@@ -2818,7 +2905,10 @@ def _save_standalone_checkpoint_across_ranks(
     """Publish only after every rank reports that its save phase returned."""
     result: dict[str, Any] = {}
     local_error: BaseException | None = None
+    previous_epoch = getattr(trainer, "_standalone_checkpoint_epoch", None)
     try:
+        if epoch is not None:
+            trainer._standalone_checkpoint_epoch = epoch
         result = _save_standalone_checkpoint(
             trainer,
             step,
@@ -2833,6 +2923,9 @@ def _save_standalone_checkpoint_across_ranks(
         )
     except Exception as exc:  # all live ranks must reach the agreement
         local_error = exc
+    finally:
+        if epoch is not None:
+            trainer._standalone_checkpoint_epoch = previous_epoch
     writer = bool(
         result.get("saved")
         and result.get("path")
@@ -3096,6 +3189,7 @@ def _finalize_standalone_checkpoint_files(
             candidates = retire_standalone_checkpoints(
                 os.path.dirname(checkpoint_path),
                 current_step=int(step),
+                current_path=checkpoint_path,
                 keep_last=retention_keep,
                 protected_paths=getattr(trainer, "_standalone_retention_protected", ()),
                 delete=getattr(trainer, "_standalone_retention_delete", False),
@@ -4094,6 +4188,15 @@ def _log_standalone_step_metrics(metrics: dict[str, float], *, rank: int) -> Non
     if rank != 0:
         return
     fields = [f"step={int(metrics.get('train/step', 0.0))}"]
+    if "train/epoch" in metrics:
+        fields.extend(
+            [
+                f"epoch={int(metrics['train/epoch'])}/{int(metrics['train/num_epochs'])}",
+                f"epoch_batch={int(metrics['train/epoch_batch'])}/{int(metrics['train/epoch_batches'])}",
+            ]
+        )
+    if "train/local_batch" in metrics:
+        fields.append(f"local_batch={int(metrics['train/local_batch'])}")
     for key, label in (
         ("train/avg_loss", "avg_loss"),
         ("train/avg_acc", "avg_acc"),

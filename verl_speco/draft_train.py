@@ -29,7 +29,6 @@ from verl_speco.trainer.draft_training_loop import (
     run_standalone_draft_training,
 )
 
-
 logger = logging.getLogger(__name__)
 
 
@@ -38,6 +37,20 @@ def main(config):
     """Run standalone draft model training."""
 
     logging.basicConfig(level=logging.INFO)
+    if config.actor_rollout_ref.rollout.drafter.training.get("num_epochs") is not None:
+        from hydra.core.hydra_config import HydraConfig
+        from omegaconf import open_dict
+
+        prefix = "actor_rollout_ref.rollout.drafter.training."
+        explicit = [
+            item.split("=", 1)[0].lstrip("+")[len(prefix) :]
+            for item in HydraConfig.get().overrides.task
+            if item.split("=", 1)[0].lstrip("+").startswith(prefix)
+        ]
+        with open_dict(config.actor_rollout_ref.rollout.drafter.training):
+            config.actor_rollout_ref.rollout.drafter.training._epoch_explicit_fields = (
+                explicit
+            )
     log_resolved_config(config)
     result = run_standalone_draft_training(config)
     if result.get("rank", 0) == 0:

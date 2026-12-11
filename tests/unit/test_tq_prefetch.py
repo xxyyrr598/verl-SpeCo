@@ -1205,3 +1205,22 @@ def test_device_prefetch_failure_is_synchronized_across_gloo_ranks(fail_copy):
         assert all("producer failed" in row[1] for row in rows)
     else:
         assert {(row[0], row[1], row[2]) for row in rows} == {(0, "ok", 0), (1, "ok", 1)}
+
+
+def test_epoch_progress_survives_scheduled_consumer_and_tracking():
+    import torch
+    from verl_speco.trainer.standalone_tracking import _select_standalone_tracking_metrics
+
+    commands = Queue()
+    progress = {"epoch": 2, "num_epochs": 3, "epoch_batch": 1, "epoch_batches": 7}
+    item = command(0)
+    item["epoch_progress"] = progress
+    commands.put(item)
+    commands.put({"kind": "stop"})
+    loader = TQFeatureDataLoader(Store(), batch_size=1, rank=0, world_size=1,
+        scheduled_commands=commands, prepare_batch=lambda entries: {"input_ids": torch.ones(1)})
+    batch = next(iter(loader))
+    assert batch.epoch_progress == progress
+    selected = _select_standalone_tracking_metrics({"dspark/loss": 1.0,
+        **{f"train/{key}": float(value) for key, value in batch.epoch_progress.items()}})
+    assert all(selected[f"train/{key}"] == value for key, value in progress.items())
